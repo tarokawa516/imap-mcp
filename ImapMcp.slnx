@@ -1,0 +1,6 @@
+<Solution>
+  <Project Path="src/ImapMcp.Protocol/ImapMcp.Protocol.csproj" />
+  <Project Path="src/ImapMcp.Server/ImapMcp.Server.csproj" />
+  <Project Path="src/ImapMcp.Desktop/ImapMcp.Desktop.csproj" />
+  <Project Path="tests/ImapMcp.Tests/ImapMcp.Tests.csproj" />
+</Solution>

@@ -1,0 +1,34 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <WindowsPackageType>None</WindowsPackageType>
+    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+    <EnableMsixTooling>false</EnableMsixTooling>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="ImapMcp.Tests" />
+    <ProjectReference Include="../ImapMcp.Protocol/ImapMcp.Protocol.csproj" />
+    <ProjectReference Include="../ImapMcp.Server/ImapMcp.Server.csproj"
+                      ReferenceOutputAssembly="false" GlobalPropertiesToRemove="RuntimeIdentifier;SelfContained" />
+    <PackageReference Include="MailKit" Version="5.0.0" />
+    <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.6.5" />
+  </ItemGroup>
+  <Target Name="CopyMcpServerToDesktop" AfterTargets="Build">
+    <ItemGroup>
+      <McpServerFiles Include="../ImapMcp.Server/bin/$(Configuration)/net10.0-windows/**/*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(McpServerFiles)" DestinationFolder="$(TargetDir)mcp/%(RecursiveDir)"
+          SkipUnchangedFiles="true" />
+  </Target>
+  <Target Name="CopyMcpServerToPublish" AfterTargets="Publish">
+    <ItemGroup>
+      <PublishedMcpServerFiles Include="$(TargetDir)mcp/**/*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(PublishedMcpServerFiles)" DestinationFolder="$(PublishDir)mcp/%(RecursiveDir)"
+          SkipUnchangedFiles="true" />
+  </Target>
+</Project>
