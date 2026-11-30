@@ -20,13 +20,14 @@ public static class MailTools
         CallAsync(new MailRequest("list_mailboxes", accountId), cancellationToken);
 
     [McpServerTool(Name = "search_messages", ReadOnly = true)]
-    [Description("Search a folder by sender, subject or body text. Empty query lists recent messages by UID. Use the returned UID and UID validity for subsequent requests.")]
+    [Description("Search a folder by sender, subject or body text and optionally filter by isRead or isFlagged before applying the limit. Empty query lists recent matching messages by UID. Returns both flags, UID and UID validity.")]
     public static Task<CallToolResult> SearchMessages(Guid accountId, string folder, string? query = null, int limit = 20,
-        CancellationToken cancellationToken = default) =>
-        CallAsync(new MailRequest("search_messages", accountId, Folder: folder, Query: query, Limit: limit), cancellationToken);
+        CancellationToken cancellationToken = default, bool? isRead = null, bool? isFlagged = null) =>
+        CallAsync(new MailRequest("search_messages", accountId, Folder: folder, Query: query, Limit: limit,
+            IsRead: isRead, IsFlagged: isFlagged), cancellationToken);
 
     [McpServerTool(Name = "get_message", ReadOnly = true)]
-    [Description("Read a message without marking it as seen. Body is readable text, preferably extracted from HTML. BodyText and BodyHtml contain the available MIME alternatives. Use the folder, UID and UID validity returned by search_messages.")]
+    [Description("Read a message without marking it as seen. Returns isRead and isFlagged. Body is readable text, preferably extracted from HTML. BodyText and BodyHtml contain the available MIME alternatives. Use the folder, UID and UID validity returned by search_messages.")]
     public static Task<CallToolResult> GetMessage(Guid accountId, string folder, uint uid, uint uidValidity,
         CancellationToken cancellationToken) =>
         CallAsync(new MailRequest("get_message", accountId, Folder: folder, Uid: uid, UidValidity: uidValidity), cancellationToken);
@@ -38,8 +39,22 @@ public static class MailTools
         CallAsync(new MailRequest("move_message", accountId, Folder: folder, Destination: destination,
             Uid: uid, UidValidity: uidValidity), cancellationToken);
 
+    [McpServerTool(Name = "set_message_read", Destructive = false, Idempotent = true, OpenWorld = true)]
+    [Description("Set one message to read (isRead=true) or unread (isRead=false) using its folder, UID and UID validity. Requires approval on Windows. Use get_write_request to check the verified result.")]
+    public static Task<CallToolResult> SetMessageRead(Guid accountId, string folder, uint uid, uint uidValidity, bool isRead,
+        CancellationToken cancellationToken) =>
+        CallAsync(new MailRequest("set_message_read", accountId, Folder: folder, Uid: uid, UidValidity: uidValidity,
+            IsRead: isRead), cancellationToken);
+
+    [McpServerTool(Name = "set_message_flagged", Destructive = false, Idempotent = true, OpenWorld = true)]
+    [Description("Star (isFlagged=true) or unstar (isFlagged=false) one message using its folder, UID and UID validity. Requires approval on Windows. Use get_write_request to check the verified result.")]
+    public static Task<CallToolResult> SetMessageFlagged(Guid accountId, string folder, uint uid, uint uidValidity, bool isFlagged,
+        CancellationToken cancellationToken) =>
+        CallAsync(new MailRequest("set_message_flagged", accountId, Folder: folder, Uid: uid, UidValidity: uidValidity,
+            IsFlagged: isFlagged), cancellationToken);
+
     [McpServerTool(Name = "get_write_request", ReadOnly = true)]
-    [Description("Check a previously submitted move by request ID. Do not resubmit a pending move.")]
+    [Description("Check a previously submitted write by request ID. Wait for moved or updated on success. Check pending requests by ID instead of resubmitting them.")]
     public static Task<CallToolResult> GetWriteRequest(Guid requestId, CancellationToken cancellationToken) =>
         CallAsync(new MailRequest("get_write_request", RequestId: requestId), cancellationToken);
 

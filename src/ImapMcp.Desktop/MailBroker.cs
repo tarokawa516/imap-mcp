@@ -1,12 +1,26 @@
+using System.Text.Json.Serialization;
 using ImapMcp.Protocol;
-using MailKit;
 
 namespace ImapMcp.Desktop;
 
-internal enum MoveApproval { Once, OneHour, Deny }
+internal enum WriteApproval { Once, OneHour, Deny }
 
-internal sealed record MoveView(Guid RequestId, Guid AccountId, string Account, string Source,
-    string Destination, uint Uid, string Status, string? Message, object? Result);
+internal sealed record WriteView(Guid RequestId, Guid AccountId, string Account, string Source,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Destination,
+    uint Uid, string Status, string? Message, object? Result,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? IsRead,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? IsFlagged)
+{
+    [JsonIgnore] public bool IsMove => Destination is not null;
+    [JsonIgnore] public string ActionText => (IsRead, IsFlagged) switch
+    {
+        (true, _) => "既読にする",
+        (false, _) => "未読にする",
+        (_, true) => "スターを付ける",
+        (_, false) => "スターを外す",
+        _ => "メールを移動する"
+    };
+}
 
 internal sealed class MailBroker(SettingsStore settings, CancellationToken shutdown)
 {
@@ -17,11 +31,11 @@ internal sealed class MailBroker(SettingsStore settings, CancellationToken shutd
     private readonly ImapMail mail = new();
     private readonly SemaphoreSlim writes = new(1, 1);
     private readonly object sync = new();
-    private readonly Dictionary<Guid, MoveEntry> moves = [];
+    private readonly Dictionary<Guid, WriteEntry> requests = [];
     private readonly Dictionary<Guid, Grant> grants = [];
     private readonly Dictionary<Guid, ConnectionResult> connections = [];
 
-    public event Action<MoveView>? ApprovalRequested;
+    public event Action<WriteView>? ApprovalRequested;
 
     public async Task<MailReply> DispatchAsync(MailRequest request, CancellationToken cancellationToken)
     {
@@ -36,9 +50,9 @@ internal sealed class MailBroker(SettingsStore settings, CancellationToken shutd
                         name = account.Name
                     }).ToArray());
                 case "get_write_request":
-                    return GetMove(request.RequestId);
-                case "move_message":
-                    return SubmitMove(request);
+                    return GetWrite(request.RequestId);
+                case "move_message" or "set_message_read" or "set_message_flagged":
+                    return SubmitWrite(request);
                 case "list_mailboxes" or "search_messages" or "get_message":
                     return await ReadAsync(request, cancellationToken);
                 default:
@@ -51,12 +65,12 @@ internal sealed class MailBroker(SettingsStore settings, CancellationToken shutd
         }
     }
 
-    public MoveView[] PendingMoves()
+    public WriteView[] PendingWrites()
     {
         lock (sync)
         {
             Prune();
-            return moves.Values.Where(move => move.Status == "pending").Select(move => move.View()).ToArray();
+            return requests.Values.Where(entry => entry.Status == "pending").Select(entry => entry.View()).ToArray();
         }
     }
 
@@ -104,26 +118,30 @@ internal sealed class MailBroker(SettingsStore settings, CancellationToken shutd
         }
     }
 
-    public bool Resolve(Guid requestId, MoveApproval approval)
+    public bool Resolve(Guid requestId, WriteApproval approval)
     {
-        MoveEntry entry;
+        WriteEntry entry;
         lock (sync)
         {
             Prune();
-            if (!moves.TryGetValue(requestId, out var pending) || pending.Status != "pending")
+            if (!requests.TryGetValue(requestId, out var pending) || pending.Status != "pending")
                 return false;
             entry = pending;
-            if (approval == MoveApproval.Deny)
+            if (approval == WriteApproval.Deny)
             {
                 Complete(entry, "denied", "Windowsで拒否されました。");
                 return true;
             }
-            if (approval == MoveApproval.OneHour)
+            if (approval == WriteApproval.OneHour)
+            {
+                if (!entry.IsMove)
+                    return false;
                 grants[entry.Account.Id] = new Grant(entry.Account.Revision, Environment.TickCount64 + GrantLifetime);
-            Queue(entry, approval == MoveApproval.OneHour);
+            }
+            Queue(entry, approval == WriteApproval.OneHour);
         }
 
-        _ = ExecuteMoveAsync(entry);
+        _ = ExecuteWriteAsync(entry);
         return true;
     }
 
@@ -143,29 +161,37 @@ internal sealed class MailBroker(SettingsStore settings, CancellationToken shutd
         }
     }
 
-    private MailReply SubmitMove(MailRequest request)
+    private MailReply SubmitWrite(MailRequest request)
     {
         var account = settings.Find(request.AccountId);
         var source = ImapMail.ValidateFolder(request.Folder);
-        var destination = ImapMail.ValidateFolder(request.Destination);
-        if (source == destination || request.Uid == 0 || request.UidValidity == 0)
-            return new MailReply("error", Message: "別の移動先フォルダーと、有効なUID・UIDVALIDITYを指定してください。");
+        if (request.Operation == "move_message")
+        {
+            var destination = ImapMail.ValidateFolder(request.Destination);
+            if (source == destination || request.Uid == 0 || request.UidValidity == 0)
+                return new MailReply("error", Message: "別の移動先フォルダーと、有効なUID・UIDVALIDITYを指定してください。");
+        }
+        else if (request.Uid == 0 || request.UidValidity == 0 ||
+                 (request.Operation == "set_message_read" ? request.IsRead : request.IsFlagged) is null)
+        {
+            return new MailReply("error", Message: "有効なUID・UIDVALIDITYと、変更後のフラグの状態を指定してください。");
+        }
 
-        MoveEntry entry;
-        MoveView snapshot;
+        WriteEntry entry;
+        WriteView snapshot;
         lock (sync)
         {
             Prune();
-            var duplicate = moves.Values.FirstOrDefault(move => move.Request == request && move.Account == account &&
-                move.Status is "pending" or "queued" or "executing" or "moved");
+            var duplicate = requests.Values.FirstOrDefault(entry => entry.Request == request && entry.Account == account &&
+                entry.Status is "pending" or "queued" or "executing" or "moved");
             if (duplicate is not null)
                 return Reply(duplicate.View());
-            if (moves.Values.Count(move => move.Status is "pending" or "queued" or "executing") >= 24 || moves.Count >= 512)
-                return new MailReply("error", Message: "現在、移動要求が多すぎます。保留中の要求を確認してください。");
+            if (requests.Values.Count(entry => entry.Status is "pending" or "queued" or "executing") >= 24 || requests.Count >= 512)
+                return new MailReply("error", Message: "現在、書き込み要求が多すぎます。保留中の要求を確認してください。");
 
-            entry = new MoveEntry(Guid.NewGuid(), account, request, Environment.TickCount64 + RequestLifetime);
-            moves.Add(entry.Id, entry);
-            if (HasGrant(account))
+            entry = new WriteEntry(Guid.NewGuid(), account, request, Environment.TickCount64 + RequestLifetime);
+            requests.Add(entry.Id, entry);
+            if (entry.IsMove && HasGrant(account))
                 Queue(entry, requireGrant: true);
             snapshot = entry.View();
         }
@@ -173,22 +199,22 @@ internal sealed class MailBroker(SettingsStore settings, CancellationToken shutd
         if (snapshot.Status == "pending")
             ApprovalRequested?.Invoke(snapshot);
         else
-            _ = ExecuteMoveAsync(entry);
+            _ = ExecuteWriteAsync(entry);
         return Reply(snapshot);
     }
 
-    private MailReply GetMove(Guid id)
+    private MailReply GetWrite(Guid id)
     {
         lock (sync)
         {
             Prune();
-            return moves.TryGetValue(id, out var entry)
+            return requests.TryGetValue(id, out var entry)
                 ? Reply(entry.View())
-                : new MailReply("error", Message: "移動要求が見つかりません。");
+                : new MailReply("error", Message: "書き込み要求が見つかりません。");
         }
     }
 
-    private async Task ExecuteMoveAsync(MoveEntry entry)
+    private async Task ExecuteWriteAsync(WriteEntry entry)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(shutdown);
         timeout.CancelAfter(ImapTimeout);
@@ -207,7 +233,18 @@ internal sealed class MailBroker(SettingsStore settings, CancellationToken shutd
             var login = settings.Login(entry.Account.Id);
             if (login.Account != entry.Account)
                 throw new InvalidOperationException("アカウント設定が変更されました。");
-            var result = await mail.MoveAsync(login, entry.Request, execute =>
+            var result = entry.IsMove
+                ? await mail.MoveAsync(login, entry.Request, AuthorizeAndExecute, timeout.Token)
+                : await mail.SetFlagAsync(login, entry.Request, AuthorizeAndExecute, timeout.Token);
+
+            lock (sync)
+            {
+                entry.Result = result;
+                Complete(entry, entry.IsMove ? "moved" : "updated", null);
+            }
+            RecordConnection(entry.Account, "接続成功");
+
+            Task<object> AuthorizeAndExecute(Func<Task<object>> execute)
             {
                 lock (sync)
                 {
@@ -218,20 +255,17 @@ internal sealed class MailBroker(SettingsStore settings, CancellationToken shutd
                         return execute();
                     });
                 }
-            }, timeout.Token);
-
-            lock (sync)
-            {
-                entry.Result = result;
-                Complete(entry, "moved", null);
             }
-            RecordConnection(entry.Account, "接続成功");
         }
         catch (Exception ex)
         {
             var failure = ImapMail.DescribeFailure(ex);
+            if (issued)
+                failure += entry.IsMove
+                    ? " 再試行する前に移動元と移動先を確認してください。"
+                    : " 再試行する前にメールの現在のフラグを確認してください。";
             lock (sync)
-                Complete(entry, "failed", issued ? failure + " 再試行する前に移動元と移動先を確認してください。" : failure);
+                Complete(entry, "failed", failure);
         }
         finally
         {
@@ -240,7 +274,7 @@ internal sealed class MailBroker(SettingsStore settings, CancellationToken shutd
         }
     }
 
-    private void VerifyApproval(MoveEntry entry, CancellationToken cancellationToken)
+    private void VerifyApproval(WriteEntry entry, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (!settings.Current.Accounts.Contains(entry.Account))
@@ -265,39 +299,39 @@ internal sealed class MailBroker(SettingsStore settings, CancellationToken shutd
     {
         var now = Environment.TickCount64;
         var accounts = settings.Current.Accounts;
-        foreach (var move in moves.Values)
+        foreach (var entry in requests.Values)
         {
-            if (move.Status == "pending" && (move.Until <= now || !accounts.Contains(move.Account)))
-                Complete(move, "expired", "要求が失効しました。必要に応じて再検索してください。");
+            if (entry.Status == "pending" && (entry.Until <= now || !accounts.Contains(entry.Account)))
+                Complete(entry, "expired", "要求が失効しました。必要に応じて再検索してください。");
         }
-        foreach (var id in moves.Where(pair => pair.Value.Completed > 0 && pair.Value.Completed + ResultLifetime <= now)
+        foreach (var id in requests.Where(pair => pair.Value.Completed > 0 && pair.Value.Completed + ResultLifetime <= now)
                      .Select(pair => pair.Key).ToArray())
-            moves.Remove(id);
+            requests.Remove(id);
         foreach (var id in grants.Where(pair => pair.Value.Until <= now ||
                      !accounts.Any(account => account.Id == pair.Key && account.Revision == pair.Value.Revision))
                      .Select(pair => pair.Key).ToArray())
             grants.Remove(id);
     }
 
-    private static void Queue(MoveEntry entry, bool requireGrant)
+    private static void Queue(WriteEntry entry, bool requireGrant)
     {
         entry.Status = "queued";
         entry.RequiresGrant = requireGrant;
         entry.Until = Environment.TickCount64 + RequestLifetime;
     }
 
-    private static void Complete(MoveEntry entry, string status, string? message)
+    private static void Complete(WriteEntry entry, string status, string? message)
     {
         entry.Status = status;
         entry.Message = message;
         entry.Completed = Environment.TickCount64;
     }
 
-    private static MailReply Reply(MoveView view) => new(view.Status, view, view.Message);
+    private static MailReply Reply(WriteView view) => new(view.Status, view, view.Message);
     private sealed record Grant(Guid Revision, long Until);
     private sealed record ConnectionResult(Guid Revision, DateTimeOffset When, string Text);
 
-    private sealed class MoveEntry(Guid id, MailAccount account, MailRequest request, long until)
+    private sealed class WriteEntry(Guid id, MailAccount account, MailRequest request, long until)
     {
         public Guid Id { get; } = id;
         public MailAccount Account { get; } = account;
@@ -308,8 +342,11 @@ internal sealed class MailBroker(SettingsStore settings, CancellationToken shutd
         public string? Message { get; set; }
         public object? Result { get; set; }
         public bool RequiresGrant { get; set; }
+        public bool IsMove => Request.Operation == "move_message";
 
-        public MoveView View() => new(Id, Account.Id, Account.Name, Request.Folder!, Request.Destination!,
-            Request.Uid, Status, Message, Result);
+        public WriteView View() => new(Id, Account.Id, Account.Name, Request.Folder!, IsMove ? Request.Destination : null,
+            Request.Uid, Status, Message, Result,
+            Request.Operation == "set_message_read" ? Request.IsRead : null,
+            Request.Operation == "set_message_flagged" ? Request.IsFlagged : null);
     }
 }

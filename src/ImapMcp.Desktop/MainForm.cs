@@ -6,13 +6,14 @@ namespace ImapMcp.Desktop;
 internal sealed class MainForm : Form
 {
     private readonly SettingsStore settings;
+    private readonly bool startInTray;
     private readonly CancellationTokenSource shutdown = new();
     private readonly MailBroker broker;
     private readonly PipeListener listener;
     private readonly TunnelClient tunnel = new();
     private readonly Label status = Ui.Label("ローカルMCPを準備しています");
     private readonly ListView accounts = CreateList(("IMAPアカウント", 190), ("最終接続結果", 240), ("書き込み権限", 200));
-    private readonly ListView pending = CreateList(("アカウント", 140), ("移動元", 170), ("移動先", 170), ("UID", 95));
+    private readonly ListView pending = CreateList(("アカウント", 140), ("フォルダー", 170), ("操作", 210), ("UID", 95));
     private readonly NotifyIcon tray;
     private readonly ContextMenuStrip trayMenu = new();
     private readonly System.Windows.Forms.Timer timer = new() { Interval = 1000 };
@@ -26,9 +27,10 @@ internal sealed class MainForm : Form
     private bool closing;
     private bool disposed;
 
-    public MainForm(SettingsStore settings)
+    public MainForm(SettingsStore settings, bool startInTray)
     {
         this.settings = settings;
+        this.startInTray = startInTray;
         broker = new MailBroker(settings, shutdown.Token);
         listener = new PipeListener(broker, shutdown.Token);
         Text = "ImapMcp";
@@ -37,6 +39,11 @@ internal sealed class MainForm : Form
         ClientSize = new Size(740, 510);
         MinimumSize = new Size(650, 440);
         AutoScaleMode = AutoScaleMode.Dpi;
+        if (startInTray)
+        {
+            ShowInTaskbar = false;
+            WindowState = FormWindowState.Minimized;
+        }
 
         tunnelButton = Ui.Button("トンネル開始", (_, _) => ToggleTunnel());
         revokeButton = Ui.Button("書き込み許可を解除", (_, _) =>
@@ -65,7 +72,7 @@ internal sealed class MainForm : Form
         layout.Controls.Add(Ui.Label("IMAPアカウント", heading: true), 0, 2);
         layout.Controls.Add(accounts, 0, 3);
         layout.Controls.Add(Ui.Buttons(revokeButton), 0, 4);
-        layout.Controls.Add(Ui.Label("承認待ちのメール移動", heading: true), 0, 5);
+        layout.Controls.Add(Ui.Label("承認待ちの書き込み要求", heading: true), 0, 5);
         layout.Controls.Add(pending, 0, 6);
         layout.Controls.Add(Ui.Buttons(reviewButton), 0, 7);
         Controls.Add(layout);
@@ -107,6 +114,15 @@ internal sealed class MainForm : Form
         }
         listener.Start();
         timer.Start();
+        if (startInTray)
+        {
+            Hide();
+            try { tunnel.Start(settings.Current.Tunnel); }
+            catch (Exception ex)
+            {
+                tray.ShowBalloonTip(5000, "ImapMcpのトンネルを開始できません", ex.Message, ToolTipIcon.Error);
+            }
+        }
         RefreshLists();
         _ = RefreshStatusAsync();
     }
@@ -142,8 +158,12 @@ internal sealed class MainForm : Form
                 : "読み取り専用";
             return (account.Id, new[] { account.Name, broker.ConnectionStatus(account), permission });
         }));
-        UpdateList(pending, broker.PendingMoves().Select(move =>
-            (move.RequestId, new[] { move.Account, move.Source, move.Destination, move.Uid.ToString() })));
+        UpdateList(pending, broker.PendingWrites().Select(request => (request.RequestId, new[]
+        {
+            request.Account, request.Source,
+            request.IsMove ? $"移動先  {request.Destination}" : request.ActionText,
+            request.Uid.ToString()
+        })));
         UpdateSelection();
     }
 
@@ -183,35 +203,37 @@ internal sealed class MainForm : Form
         settingsWindow.Show(this);
     }
 
-    private void OnApprovalRequested(MoveView move) => PostToUi(() =>
+    private void OnApprovalRequested(WriteView request) => PostToUi(() =>
     {
         RefreshLists();
+        var text = request.IsMove
+            ? "メール移動の要求があります。クリックして確認してください。"
+            : $"「{request.ActionText}」要求があります。クリックして確認してください。";
         if (notificationsAvailable)
         {
             try
             {
                 var notification = new AppNotificationBuilder()
                     .AddText("ImapMcpの書き込み承認")
-                    .AddText("メール移動の要求があります。クリックして確認してください。")
-                    .AddArgument("request", move.RequestId.ToString("D"))
+                    .AddText(text)
+                    .AddArgument("request", request.RequestId.ToString("D"))
                     .BuildNotification();
                 AppNotificationManager.Default.Show(notification);
             }
             catch (Exception)
             {
-                NotifyViaTray();
+                NotifyViaTray(text);
             }
         }
         else
         {
-            NotifyViaTray();
+            NotifyViaTray(text);
         }
         if (approval is null)
-            OpenApproval(move.RequestId);
+            OpenApproval(request.RequestId);
     });
 
-    private void NotifyViaTray() => tray.ShowBalloonTip(5000, "ImapMcpの書き込み承認",
-        "メール移動の要求があります。クリックして確認してください。", ToolTipIcon.Info);
+    private void NotifyViaTray(string text) => tray.ShowBalloonTip(5000, "ImapMcpの書き込み承認", text, ToolTipIcon.Info);
 
     private void OnNotificationInvoked(AppNotificationManager sender, AppNotificationActivatedEventArgs args)
     {
@@ -231,7 +253,7 @@ internal sealed class MainForm : Form
 
     private void OpenSelectedRequest()
     {
-        if ((SelectedId(pending) ?? broker.PendingMoves().FirstOrDefault()?.RequestId) is { } id)
+        if ((SelectedId(pending) ?? broker.PendingWrites().FirstOrDefault()?.RequestId) is { } id)
             OpenApproval(id);
     }
 
@@ -246,14 +268,14 @@ internal sealed class MainForm : Form
             }
             existing.Close();
         }
-        var move = broker.PendingMoves().FirstOrDefault(candidate => candidate.RequestId == id);
-        if (move is null)
+        var request = broker.PendingWrites().FirstOrDefault(candidate => candidate.RequestId == id);
+        if (request is null)
         {
             RestoreWindow();
             return;
         }
 
-        approval = new ApprovalForm(move, choice =>
+        approval = new ApprovalForm(request, choice =>
         {
             if (!broker.Resolve(id, choice))
                 Ui.Error(this, "この要求はすでに失効したか、処理されています。");
@@ -269,6 +291,7 @@ internal sealed class MainForm : Form
 
     private void RestoreWindow()
     {
+        ShowInTaskbar = true;
         Show();
         if (WindowState == FormWindowState.Minimized)
             WindowState = FormWindowState.Normal;

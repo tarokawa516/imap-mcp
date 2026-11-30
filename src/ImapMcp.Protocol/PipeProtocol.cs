@@ -8,7 +8,8 @@ namespace ImapMcp.Protocol;
 public sealed record MailRequest(
     string Operation, Guid AccountId = default, string? Folder = null,
     string? Destination = null, string? Query = null, int Limit = 20,
-    uint Uid = 0, uint UidValidity = 0, Guid RequestId = default);
+    uint Uid = 0, uint UidValidity = 0, Guid RequestId = default,
+    bool? IsRead = null, bool? IsFlagged = null);
 
 public sealed record MailReply(string Status, object? Data = null, string? Message = null);
 

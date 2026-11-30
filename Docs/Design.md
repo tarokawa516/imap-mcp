@@ -6,14 +6,20 @@
 | --- | --- |
 | `list_accounts` | 表示名とアカウントIDを取得 |
 | `list_mailboxes` | アカウントのフォルダー名を取得 |
-| `search_messages` | フォルダー内を件名・差出人・本文で検索。UIDとUIDVALIDITYを取得 |
-| `get_message` | UIDを指定して本文、プレーンテキスト、HTMLを取得。読み取り専用でフォルダーを開く |
+| `search_messages` | フォルダー内を件名・差出人・本文やフラグで検索。UID、UIDVALIDITY、既読・スターの状態を取得 |
+| `get_message` | UIDを指定して本文、プレーンテキスト、HTML、既読・スターの状態を取得 |
 | `move_message` | アカウント内の2つのフォルダー間でメールを1件移動 |
-| `get_write_request` | 移動要求の状態を確認 |
+| `set_message_read` | `isRead: true` で既読、`isRead: false` で未読にする |
+| `set_message_flagged` | `isFlagged: true` でスターを付け、`isFlagged: false` で外す |
+| `get_write_request` | 書き込み要求の状態を確認 |
 
 ## メールのヘッダーと本文
 
 `search_messages` と `get_message` は元のSubject・Fromヘッダーを取得し、RFC 2047のencoded-word、折り返し、ISO-2022-JPやUTF-8を処理します。元の値を取得できない場合はIMAPのENVELOPEを使います。
+
+どちらも `isRead`（IMAPの `\Seen`）と `isFlagged`（`\Flagged`）を真偽値で返します。`search_messages` では、たとえば `isRead: false` を渡すと、件数上限を適用する前に未読メールだけを検索します。両方のフラグを指定した場合は両方に一致するメールを検索します。
+
+`search_messages` の `matched` は上限適用前の一致件数です。上限は既定で20件で、指定値は1〜50件に収めます。一致したUIDの大きい方から取得対象を選び、`messages` はUID降順で返します。IMAPサーバーにはUID昇順で取得を依頼します。降順のUID範囲を渡すと、一部のサーバーでその範囲のメールが欠落するためです。
 
 | `get_message` の項目 | 内容 |
 | --- | --- |
@@ -27,12 +33,13 @@
 
 HTMLからのテキスト抽出は、取得したHTMLパート全体を使って行います。`bodyHtml` だけが出力上限に達した場合も `truncated` は `true` になります。その場合は、要約用の `body` が上限内で全文を含むことがあります。
 
-## 移動要求
+## 書き込み要求
 
 - 許可がないときは要求を保留し、Windowsに通知します。トレイやメイン画面からも保留中の要求を確認できます。通知の表示設定やWindowsのフォーカス制御により、通知や承認ダイアログが前面に表示されないことがあります。
-- 「今回だけ許可」は画面に表示された移動を実行します。「このアカウントで移動を1時間許可」はその移動を実行し、同じアカウント内の後続の移動にも適用します。許可はメモリに保持し、期限切れ、手動解除、アプリの終了、対象アカウントの設定変更で失効します。
-- MCPクライアントは `pending` や `queued` を受け取った場合、要求を再送せず、返された `requestId` で状態を確認します。処理結果の状態には `moved`、`denied`、`expired`、`failed` があります。承認待ち要求は5分で失効します。
+- 「今回だけ許可」は画面に表示された操作を実行します。既読・スターの変更は要求ごとに承認します。「このアカウントで移動を1時間許可」は同じアカウント内の後続の移動にも適用します。許可はメモリに保持し、期限切れ、手動解除、アプリの終了、対象アカウントの設定変更で失効します。
+- MCPクライアントは `pending`、`queued`、`executing` の間、返された `requestId` を `get_write_request` に渡して状態を確認します。成功時は移動が `moved`、フラグ変更が `updated` になります。その他の処理結果は `denied`、`expired`、`failed` です。承認待ち要求は5分で失効します。
 - 移動では両方のフォルダーを一つのIMAP接続で解決し、UIDVALIDITYを再確認します。サーバーに `MOVE` または `UIDPLUS` が必要です。通信が移動の途中で切れた場合は、再試行の前に両方のフォルダーを確認してください。
+- フラグ変更には、`list_accounts` で得た `accountId` と、`search_messages` が返す `folder`、`uid`、`uidValidity` を指定します。実行時にUIDVALIDITYを検証し、指定されたフラグだけを追加または削除します。変更後にIMAPから再取得した両フラグは、成功した要求の `data.result.isRead` と `data.result.isFlagged` で確認できます。
 
 ## 保存先
 

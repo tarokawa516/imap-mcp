@@ -4,10 +4,10 @@ internal sealed class ApprovalForm : Form
 {
     public Guid RequestId { get; }
 
-    public ApprovalForm(MoveView move, Action<MoveApproval> decide)
+    public ApprovalForm(WriteView request, Action<WriteApproval> decide)
     {
-        RequestId = move.RequestId;
-        Text = "ImapMcp — メール移動の承認";
+        RequestId = request.RequestId;
+        Text = request.IsMove ? "ImapMcp — メール移動の承認" : "ImapMcp — メールの状態変更の承認";
         AutoScaleMode = AutoScaleMode.Dpi;
         StartPosition = FormStartPosition.CenterScreen;
         ClientSize = new Size(560, 244);
@@ -16,22 +16,24 @@ internal sealed class ApprovalForm : Form
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        layout.Controls.Add(Ui.Label("このメールの移動を許可しますか？", heading: true));
+        layout.Controls.Add(Ui.Label("この操作を許可しますか？", heading: true));
         layout.Controls.Add(new TextBox
         {
             ReadOnly = true, Multiline = true, ScrollBars = ScrollBars.Vertical, Dock = DockStyle.Fill,
-            Text = $"アカウント  {move.Account}\r\n移動元  {move.Source}\r\n移動先  {move.Destination}\r\nメールUID  {move.Uid}"
+            Text = request.IsMove
+                ? $"アカウント  {request.Account}\r\n移動元  {request.Source}\r\n移動先  {request.Destination}\r\nメールUID  {request.Uid}"
+                : $"アカウント  {request.Account}\r\nフォルダー  {request.Source}\r\n操作  {request.ActionText}\r\nメールUID  {request.Uid}"
         });
-        var deny = Ui.Button("拒否", (_, _) => Resolve(MoveApproval.Deny));
-        layout.Controls.Add(Ui.Buttons(
-            Ui.Button("今回だけ許可", (_, _) => Resolve(MoveApproval.Once)),
-            Ui.Button("このアカウントで移動を1時間許可", (_, _) => Resolve(MoveApproval.OneHour)),
-            deny));
+        var allow = Ui.Button("今回だけ許可", (_, _) => Resolve(WriteApproval.Once));
+        var deny = Ui.Button("拒否", (_, _) => Resolve(WriteApproval.Deny));
+        layout.Controls.Add(request.IsMove ? Ui.Buttons(allow,
+            Ui.Button("このアカウントで移動を1時間許可", (_, _) => Resolve(WriteApproval.OneHour)),
+            deny) : Ui.Buttons(allow, deny));
         Controls.Add(layout);
         ActiveControl = deny;
         AcceptButton = deny;
 
-        void Resolve(MoveApproval choice)
+        void Resolve(WriteApproval choice)
         {
             decide(choice);
             Close();
