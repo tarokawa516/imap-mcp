@@ -55,10 +55,17 @@ internal sealed class ImapMail
         using var client = await ConnectAsync(login, cancellationToken);
         var source = await client.GetFolderAsync(ValidateFolder(request.Folder), cancellationToken);
         var destination = await client.GetFolderAsync(ValidateFolder(request.Destination), cancellationToken);
+        return await MoveFolderMessageAsync(source, destination, client.Capabilities, request, authorizeAndExecute, cancellationToken);
+    }
+
+    internal static async Task<object> MoveFolderMessageAsync(IMailFolder source, IMailFolder destination,
+        ImapCapabilities capabilities, MailRequest request, Func<Func<Task<object>>, Task<object>> authorizeAndExecute,
+        CancellationToken cancellationToken)
+    {
         if (ReferenceEquals(source, destination) || source.FullName == destination.FullName)
             throw new InvalidOperationException("移動元と移動先に別のフォルダーを指定してください。");
 
-        if (!client.Capabilities.Contains(ImapCapability.Move) && !client.Capabilities.Contains(ImapCapability.UidPlus))
+        if (!capabilities.Contains(ImapCapability.Move) && !capabilities.Contains(ImapCapability.UidPlus))
             throw new InvalidOperationException("このIMAPサーバーはMOVEまたはUIDPLUSに対応していないため、メールを安全に移動できません。");
         if (await source.OpenAsync(FolderAccess.ReadWrite, cancellationToken) != FolderAccess.ReadWrite)
             throw new InvalidOperationException("移動元のフォルダーには書き込めません。");

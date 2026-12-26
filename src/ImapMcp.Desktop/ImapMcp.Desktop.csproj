@@ -14,7 +14,8 @@
     <ProjectReference Include="../ImapMcp.Protocol/ImapMcp.Protocol.csproj" />
     <ProjectReference Include="../ImapMcp.Server/ImapMcp.Server.csproj"
                       ReferenceOutputAssembly="false" GlobalPropertiesToRemove="RuntimeIdentifier;SelfContained" />
-    <PackageReference Include="MailKit" Version="5.0.0" />
+    <PackageReference Include="MailKit" Version="5.2.0" />
+    <PackageReference Include="MimeKit.Core" Version="5.2.0" />
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.6.5" />
   </ItemGroup>
   <Target Name="CopyMcpServerToDesktop" AfterTargets="Build">

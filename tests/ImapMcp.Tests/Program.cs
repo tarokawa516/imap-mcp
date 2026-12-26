@@ -4,6 +4,7 @@ using System.Text.Json;
 using ImapMcp.Desktop;
 using ImapMcp.Protocol;
 using MailKit;
+using MailKit.Net.Imap;
 using MailKit.Search;
 using MimeKit;
 
@@ -139,6 +140,37 @@ fixture.ApplyStore = false;
 await CheckRejectedAsync(markRead, "指定したフラグの状態を確認できませんでした");
 Check(fixture.FlagStores == 5, "a successful STORE response alone does not confirm a flag change");
 
+var moveRequest = request with { Operation = "move_message", Destination = "Archive" };
+var (source, sourceFixture) = TestFolder.Create(uid);
+var (destination, _) = TestFolder.Create(new UniqueId(90), "Archive");
+var moveCapability = new ImapCapabilities([ImapCapability.Move], ["MOVE"]);
+var uidPlusCapability = new ImapCapabilities([ImapCapability.UidPlus], ["UIDPLUS"]);
+var moveApproved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+var pendingMove = ImapMail.MoveFolderMessageAsync(source, destination, moveCapability, moveRequest, async execute =>
+{
+    await moveApproved.Task;
+    return await execute();
+}, CancellationToken.None);
+Check(sourceFixture.Moves == 0 && !pendingMove.IsCompleted, "MOVE waits for authorization");
+moveApproved.SetResult();
+result = JsonSerializer.SerializeToElement(await pendingMove, PipeProtocol.Json);
+Check(sourceFixture.Moves == 1 && sourceFixture.MoveDestination == destination &&
+    result.GetProperty("destination").GetString() == "Archive" && result.GetProperty("destinationUid").GetUInt32() == 91,
+    "MOVE uses the validated UID and reports the destination UID");
+
+sourceFixture.MovedUid = null;
+result = JsonSerializer.SerializeToElement(await ImapMail.MoveFolderMessageAsync(source, destination, uidPlusCapability,
+    moveRequest, execute => execute(), CancellationToken.None), PipeProtocol.Json);
+Check(sourceFixture.Moves == 2 && result.GetProperty("destinationUid").ValueKind == JsonValueKind.Null,
+    "UIDPLUS fallback permits a move with no destination UID returned");
+
+await CheckMoveRejectedAsync(source, destination, moveCapability, moveRequest with { UidValidity = 41 }, "UIDVALIDITY");
+await CheckMoveRejectedAsync(source, source, moveCapability, moveRequest, "別のフォルダー");
+await CheckMoveRejectedAsync(source, destination, new ImapCapabilities([], []), moveRequest, "MOVEまたはUIDPLUS");
+sourceFixture.MessageExists = false;
+await CheckMoveRejectedAsync(source, destination, moveCapability, moveRequest, "メールが見つかりません");
+Check(sourceFixture.Moves == 2, "invalid or missing messages and unsafe capabilities never invoke MOVE");
+
 var settingsDirectory = Directory.CreateTempSubdirectory();
 var settingsPath = Path.Combine(settingsDirectory.FullName, "settings.json");
 try
@@ -161,6 +193,11 @@ try
     Check(broker.Resolve(writeView.RequestId, WriteApproval.Deny), "Windows can deny a pending flag write");
     var status = await broker.DispatchAsync(new MailRequest("get_write_request", RequestId: writeView.RequestId), CancellationToken.None);
     Check(status.Status == "denied", "get_write_request reports the denied flag write");
+
+    broker.Revoke(account.Id);
+    var moveAfterRevoke = await broker.DispatchAsync(moveRequest with { AccountId = account.Id, Uid = 38 }, CancellationToken.None);
+    Check(broker.RemainingPermission(account) == TimeSpan.Zero && moveAfterRevoke is { Status: "pending", Data: WriteView revokedView } &&
+        broker.Resolve(revokedView.RequestId, WriteApproval.Deny), "revoking a move grant restores approval for the next move");
 }
 finally
 {
@@ -185,6 +222,21 @@ async Task CheckRejectedAsync(MailRequest mailRequest, string expected)
         return;
     }
     throw new InvalidOperationException($"Expected flag update to fail: {expected}");
+}
+
+static async Task CheckMoveRejectedAsync(IMailFolder source, IMailFolder destination, ImapCapabilities capabilities,
+    MailRequest mailRequest, string expected)
+{
+    try
+    {
+        await ImapMail.MoveFolderMessageAsync(source, destination, capabilities, mailRequest,
+            _ => throw new Exception("Invalid move reached authorization."), CancellationToken.None);
+    }
+    catch (InvalidOperationException ex) when (ex.Message.Contains(expected, StringComparison.Ordinal))
+    {
+        return;
+    }
+    throw new InvalidOperationException($"Expected move to fail: {expected}");
 }
 
 static HeaderList LoadHeaders(string raw)
@@ -227,12 +279,18 @@ public class TestFolder : DispatchProxy
     public bool ApplyStore { get; set; } = true;
     public int FlagStores { get; private set; }
     public IStoreFlagsRequest? LastStore { get; private set; }
+    public string FullName { get; private set; } = "News";
+    public bool MessageExists { get; set; } = true;
+    public int Moves { get; private set; }
+    public IMailFolder? MoveDestination { get; private set; }
+    public UniqueId? MovedUid { get; set; } = new UniqueId(91);
 
-    public static (IMailFolder Folder, TestFolder Fixture) Create(UniqueId uid)
+    public static (IMailFolder Folder, TestFolder Fixture) Create(UniqueId uid, string fullName = "News")
     {
         var folder = Create<IMailFolder, TestFolder>();
         var fixture = (TestFolder)folder;
         fixture.Summary = new MessageSummary(0) { UniqueId = uid, Flags = MessageFlags.Flagged };
+        fixture.FullName = fullName;
         return (folder, fixture);
     }
 
@@ -241,7 +299,7 @@ public class TestFolder : DispatchProxy
         switch (method?.Name)
         {
             case "get_FullName":
-                return "News";
+                return FullName;
             case "get_UidValidity":
                 return 42u;
             case "OpenAsync" when (args?[0]) is FolderAccess.ReadOnly:
@@ -263,6 +321,14 @@ public class TestFolder : DispatchProxy
             case "FetchAsync" when (args?[0]) is IList<UniqueId> uids && uids.SequenceEqual([Summary.UniqueId]) &&
                                    args[1] is IFetchRequest flagsFetch && flagsFetch.Items == (MessageSummaryItems.UniqueId | MessageSummaryItems.Flags):
                 return Task.FromResult<IList<IMessageSummary>>([Summary]);
+            case "FetchAsync" when (args?[0]) is IList<UniqueId> moveUids && moveUids.SequenceEqual([Summary.UniqueId]) &&
+                                   args[1] is IFetchRequest moveFetch && moveFetch.Items == MessageSummaryItems.UniqueId:
+                return Task.FromResult<IList<IMessageSummary>>(MessageExists ? [Summary] : []);
+            case "MoveToAsync" when (args?[0]) is IList<UniqueId> moveTargets && moveTargets.SequenceEqual([Summary.UniqueId]) &&
+                                    moveTargets[0].Validity == 42u && args[1] is IMoveRequest move:
+                Moves++;
+                MoveDestination = move.Destination;
+                return Task.FromResult(MovedUid is { } movedUid ? new UniqueIdMap(moveTargets, [movedUid]) : UniqueIdMap.Empty);
             case "StoreAsync" when (args?[0]) is UniqueId target && target == Summary.UniqueId && target.Validity == 42u &&
                                     (args[1]) is IStoreFlagsRequest change:
                 FlagStores++;
